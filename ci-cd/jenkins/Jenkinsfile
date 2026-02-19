@@ -1,0 +1,147 @@
+// Terraform CI/CD Pipeline for Jenkins
+// Supports multi-environment deployment with approval gates
+
+pipeline {
+    agent any
+
+    parameters {
+        choice(
+            name: 'ENVIRONMENT',
+            choices: ['dev', 'staging', 'prod'],
+            description: 'Target environment for deployment'
+        )
+        choice(
+            name: 'ACTION',
+            choices: ['plan', 'apply', 'destroy'],
+            description: 'Terraform action to perform'
+        )
+    }
+
+    environment {
+        TF_VERSION     = '1.7.0'
+        GCP_PROJECT    = credentials('gcp-project-id')
+        GCP_REGION     = 'europe-west2'
+        TF_WORKING_DIR = "terraform/environments/${params.ENVIRONMENT}"
+    }
+
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Setup Terraform') {
+            steps {
+                sh """
+                    tfenv install ${TF_VERSION}
+                    tfenv use ${TF_VERSION}
+                    terraform version
+                """
+            }
+        }
+
+        stage('Terraform Format') {
+            steps {
+                dir("${TF_WORKING_DIR}") {
+                    sh 'terraform fmt -check -recursive ../../'
+                }
+            }
+        }
+
+        stage('Terraform Init') {
+            steps {
+                dir("${TF_WORKING_DIR}") {
+                    withCredentials([file(credentialsId: 'gcp-sa-key', variable: 'GOOGLE_APPLICATION_CREDENTIALS')]) {
+                        sh 'terraform init'
+                    }
+                }
+            }
+        }
+
+        stage('Terraform Validate') {
+            steps {
+                dir("${TF_WORKING_DIR}") {
+                    sh 'terraform validate'
+                }
+            }
+        }
+
+        stage('Security Scan') {
+            steps {
+                sh 'tfsec terraform/ --soft-fail'
+            }
+        }
+
+        stage('Terraform Plan') {
+            steps {
+                dir("${TF_WORKING_DIR}") {
+                    withCredentials([file(credentialsId: 'gcp-sa-key', variable: 'GOOGLE_APPLICATION_CREDENTIALS')]) {
+                        sh 'terraform plan -out=plan.tfplan -no-color | tee plan_output.txt'
+                    }
+                }
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: "${TF_WORKING_DIR}/plan_output.txt"
+                }
+            }
+        }
+
+        stage('Approval') {
+            when {
+                allOf {
+                    expression { params.ACTION == 'apply' }
+                    expression { params.ENVIRONMENT in ['staging', 'prod'] }
+                }
+            }
+            steps {
+                input message: "Apply Terraform changes to ${params.ENVIRONMENT}?",
+                      ok: 'Approve'
+            }
+        }
+
+        stage('Terraform Apply') {
+            when {
+                expression { params.ACTION == 'apply' }
+            }
+            steps {
+                dir("${TF_WORKING_DIR}") {
+                    withCredentials([file(credentialsId: 'gcp-sa-key', variable: 'GOOGLE_APPLICATION_CREDENTIALS')]) {
+                        sh 'terraform apply -auto-approve plan.tfplan'
+                    }
+                }
+            }
+        }
+
+        stage('Post-Deploy Validation') {
+            when {
+                expression { params.ACTION == 'apply' }
+            }
+            steps {
+                sh """
+                    python3 scripts/validate_infrastructure.py \
+                        ${GCP_PROJECT} ${params.ENVIRONMENT} ${GCP_REGION}
+                """
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "Pipeline completed successfully for ${params.ENVIRONMENT}"
+        }
+        failure {
+            echo "Pipeline failed for ${params.ENVIRONMENT}"
+        }
+        cleanup {
+            cleanWs()
+        }
+    }
+}

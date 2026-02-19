@@ -1,0 +1,148 @@
+# Harness CI/CD Pipeline Configuration
+# Terraform deployment with environment promotion
+
+pipeline:
+  name: GCP Infrastructure Deployment
+  identifier: gcp_infra_deployment
+  projectIdentifier: cloud_platform
+  orgIdentifier: lbg
+  tags:
+    team: cloud-platform
+    managed_by: terraform
+
+  stages:
+    - stage:
+        name: Validate
+        identifier: validate
+        type: Custom
+        spec:
+          execution:
+            steps:
+              - step:
+                  name: Terraform Format
+                  identifier: tf_fmt
+                  type: ShellScript
+                  spec:
+                    shell: Bash
+                    source:
+                      type: Inline
+                      spec:
+                        script: |
+                          cd terraform/
+                          terraform fmt -check -recursive
+              - step:
+                  name: Terraform Validate
+                  identifier: tf_validate
+                  type: ShellScript
+                  spec:
+                    shell: Bash
+                    source:
+                      type: Inline
+                      spec:
+                        script: |
+                          cd terraform/environments/<+pipeline.variables.environment>
+                          terraform init -backend=false
+                          terraform validate
+
+    - stage:
+        name: Security Scan
+        identifier: security
+        type: Custom
+        spec:
+          execution:
+            steps:
+              - step:
+                  name: tfsec Scan
+                  identifier: tfsec
+                  type: ShellScript
+                  spec:
+                    shell: Bash
+                    source:
+                      type: Inline
+                      spec:
+                        script: |
+                          tfsec terraform/ --soft-fail
+
+    - stage:
+        name: Plan
+        identifier: plan
+        type: Custom
+        spec:
+          execution:
+            steps:
+              - step:
+                  name: Terraform Plan
+                  identifier: tf_plan
+                  type: ShellScript
+                  spec:
+                    shell: Bash
+                    source:
+                      type: Inline
+                      spec:
+                        script: |
+                          cd terraform/environments/<+pipeline.variables.environment>
+                          terraform init
+                          terraform plan -out=plan.tfplan
+
+    - stage:
+        name: Apply
+        identifier: apply
+        type: Custom
+        when:
+          pipelineStatus: Success
+        spec:
+          execution:
+            steps:
+              - step:
+                  name: Approval Gate
+                  identifier: approval
+                  type: HarnessApproval
+                  spec:
+                    approvalMessage: "Review and approve Terraform changes for <+pipeline.variables.environment>"
+                    approvers:
+                      userGroups:
+                        - cloud_platform_leads
+                    approverInputs: []
+              - step:
+                  name: Terraform Apply
+                  identifier: tf_apply
+                  type: ShellScript
+                  spec:
+                    shell: Bash
+                    source:
+                      type: Inline
+                      spec:
+                        script: |
+                          cd terraform/environments/<+pipeline.variables.environment>
+                          terraform init
+                          terraform apply -auto-approve plan.tfplan
+
+    - stage:
+        name: Validate Deployment
+        identifier: post_deploy
+        type: Custom
+        spec:
+          execution:
+            steps:
+              - step:
+                  name: Infrastructure Validation
+                  identifier: validate_infra
+                  type: ShellScript
+                  spec:
+                    shell: Bash
+                    source:
+                      type: Inline
+                      spec:
+                        script: |
+                          python3 scripts/validate_infrastructure.py \
+                            <+pipeline.variables.project_id> \
+                            <+pipeline.variables.environment>
+
+  variables:
+    - name: environment
+      type: String
+      default: dev
+      description: Target environment
+    - name: project_id
+      type: String
+      description: GCP project ID
